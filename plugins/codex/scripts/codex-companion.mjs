@@ -289,6 +289,15 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   const authStatus = await getCodexAuthStatus(cwd);
   const config = getConfig(workspaceRoot);
 
+  if (authStatus.brokerRecovery) {
+    actionsTaken = [
+      ...actionsTaken,
+      authStatus.brokerRecovery.discarded
+        ? `Discarded a stale shared Codex runtime (${authStatus.brokerRecovery.error}); the next command starts a fresh one.`
+        : `The shared Codex runtime failed (${authStatus.brokerRecovery.error}) and was kept because a job may still be using it; rerun setup after that job finishes.`
+    ];
+  }
+
   const nextSteps = [];
   if (!codexStatus.available) {
     nextSteps.push("Install Codex with `npm install -g @openai/codex`.");

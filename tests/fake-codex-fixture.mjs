@@ -295,6 +295,9 @@ rl.on("line", (line) => {
         break;
 
       case "account/read":
+        if (BEHAVIOR === "account-read-fails") {
+          throw new Error("workspace routing discovery failed");
+        }
         send({ id: message.id, result: buildAccountReadResult() });
         break;
 

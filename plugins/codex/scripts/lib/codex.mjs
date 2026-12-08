@@ -42,8 +42,14 @@ import path from "node:path";
 
 import { readJsonFile } from "./fs.mjs";
 import { BROKER_BUSY_RPC_CODE, BROKER_ENDPOINT_ENV, CodexAppServerClient } from "./app-server.mjs";
-import { loadBrokerSession } from "./broker-lifecycle.mjs";
-import { binaryAvailable } from "./process.mjs";
+import {
+  clearBrokerSession,
+  loadBrokerSession,
+  sendBrokerShutdown,
+  teardownBrokerSession
+} from "./broker-lifecycle.mjs";
+import { binaryAvailable, terminateProcessTree } from "./process.mjs";
+import { listJobs } from "./state.mjs";
 
 const SERVICE_NAME = "claude_code_codex_plugin";
 const TASK_THREAD_PREFIX = "Codex Companion Task";
@@ -907,22 +913,82 @@ function buildAppServerAuthStatus(accountResponse, configResponse) {
   });
 }
 
-async function getCodexAuthStatusFromClient(client, cwd) {
+const BROKER_SHUTDOWN_TIMEOUT_MS = 1000;
+
+function buildAuthErrorStatus(error) {
+  return buildAuthStatus({
+    loggedIn: false,
+    detail: error instanceof Error ? error.message : String(error),
+    source: "app-server"
+  });
+}
+
+/**
+ * Connects with the given options and reads the account and config state.
+ * Never throws: a failed connect or request is returned as `error` so the
+ * caller can decide whether another transport is worth trying.
+ */
+async function readCodexAuthStatus(cwd, connectOptions) {
+  let client = null;
   try {
+    client = await CodexAppServerClient.connect(cwd, connectOptions);
     const accountResponse = await client.request("account/read", { refreshToken: false });
     const configResponse = await client.request("config/read", {
       includeLayers: false,
       cwd
     });
-
-    return buildAppServerAuthStatus(accountResponse, configResponse);
+    return {
+      status: buildAppServerAuthStatus(accountResponse, configResponse),
+      transport: client.transport,
+      error: null
+    };
   } catch (error) {
-    return buildAuthStatus({
-      loggedIn: false,
-      detail: error instanceof Error ? error.message : String(error),
-      source: "app-server"
-    });
+    return {
+      status: buildAuthErrorStatus(error),
+      transport: client?.transport ?? null,
+      error
+    };
+  } finally {
+    if (client) {
+      await client.close().catch(() => {});
+    }
   }
+}
+
+/**
+ * Shuts down and forgets the broker recorded for this workspace, so the next
+ * command starts a fresh app-server that reads the current login and binary.
+ * Leaves it alone while a job may still be using it. The recorded pid is only
+ * killed when the broker answered on its socket: if the socket is gone, the
+ * broker is already dead and that pid may now belong to an unrelated process.
+ */
+async function discardBrokenBrokerSession(cwd, { brokerReachable }) {
+  const session = loadBrokerSession(cwd);
+  if (!session) {
+    return false;
+  }
+
+  const hasActiveJobs = listJobs(cwd).some((job) => job.status === "queued" || job.status === "running");
+  if (hasActiveJobs) {
+    return false;
+  }
+
+  if (brokerReachable && session.endpoint) {
+    await Promise.race([
+      sendBrokerShutdown(session.endpoint),
+      new Promise((resolve) => setTimeout(resolve, BROKER_SHUTDOWN_TIMEOUT_MS))
+    ]);
+  }
+  teardownBrokerSession({
+    endpoint: session.endpoint ?? null,
+    pidFile: session.pidFile ?? null,
+    logFile: session.logFile ?? null,
+    sessionDir: session.sessionDir ?? null,
+    pid: session.pid ?? null,
+    killProcess: brokerReachable ? terminateProcessTree : null
+  });
+  clearBrokerSession(cwd);
+  return true;
 }
 
 export function getCodexAvailability(cwd) {
@@ -979,24 +1045,38 @@ export async function getCodexAuthStatus(cwd, options = {}) {
     };
   }
 
-  let client = null;
-  try {
-    client = await CodexAppServerClient.connect(cwd, {
-      env: options.env,
-      reuseExistingBroker: true
-    });
-    return await getCodexAuthStatusFromClient(client, cwd);
-  } catch (error) {
-    return buildAuthStatus({
-      loggedIn: false,
-      detail: error instanceof Error ? error.message : String(error),
-      source: "app-server"
-    });
-  } finally {
-    if (client) {
-      await client.close().catch(() => {});
-    }
+  const env = options.env ?? process.env;
+  const brokerEndpoint = env[BROKER_ENDPOINT_ENV] ?? loadBrokerSession(cwd)?.endpoint ?? null;
+
+  const shared = await readCodexAuthStatus(cwd, { env: options.env, reuseExistingBroker: true });
+  const usedBroker = shared.transport === "broker" || (shared.transport === null && Boolean(brokerEndpoint));
+  if (!shared.error || !usedBroker) {
+    return shared.status;
   }
+
+  // The shared broker could not answer: it may be gone (ENOENT), busy with a
+  // running task, or started before the last `codex login` or Codex upgrade and
+  // still holding the old credentials. A fresh app-server reads the current
+  // state, so its answer is the one to report.
+  const direct = await readCodexAuthStatus(cwd, { env: options.env, disableBroker: true });
+  if (direct.error) {
+    return direct.status;
+  }
+
+  if (shared.error?.rpcCode === BROKER_BUSY_RPC_CODE) {
+    return direct.status;
+  }
+
+  const brokerDiscarded = await discardBrokenBrokerSession(cwd, {
+    brokerReachable: shared.transport === "broker"
+  });
+  return {
+    ...direct.status,
+    brokerRecovery: {
+      error: shared.status.detail,
+      discarded: brokerDiscarded
+    }
+  };
 }
 
 function toNumberOrNull(value) {

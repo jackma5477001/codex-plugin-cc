@@ -2843,13 +2843,110 @@ test("setup and status honor --cwd when reading shared session runtime", () => {
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, /Session runtime: shared session/);
 
+  // The recorded broker is not listening, so setup answers from a fresh
+  // app-server and forgets the dead broker of the --cwd workspace.
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
   const setup = run("node", [SCRIPT, "setup", "--cwd", targetWorkspace, "--json"], {
-    cwd: invocationWorkspace
-  ,
-    env: cleanEnv()
+    cwd: invocationWorkspace,
+    env: buildEnv(binDir)
   });
   assert.equal(setup.status, 0, setup.stderr);
   const payload = JSON.parse(setup.stdout);
-  assert.equal(payload.sessionRuntime.mode, "shared");
-  assert.equal(payload.sessionRuntime.endpoint, "unix:/tmp/fake-broker.sock");
+  assert.equal(payload.ready, true);
+  assert.equal(payload.sessionRuntime.mode, "direct");
+  assert.equal(loadBrokerSession(targetWorkspace), null);
+});
+
+test("setup recovers from a recorded broker that is no longer running", () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+
+  const deadSessionDir = makeTempDir();
+  saveBrokerSession(repo, {
+    endpoint: `unix:${path.join(deadSessionDir, "broker.sock")}`,
+    pidFile: path.join(deadSessionDir, "broker.pid"),
+    logFile: path.join(deadSessionDir, "broker.log"),
+    sessionDir: deadSessionDir,
+    pid: 999999
+  });
+
+  const setup = run("node", [SCRIPT, "setup", "--json"], {
+    cwd: repo,
+    env: buildEnv(binDir)
+  });
+  assert.equal(setup.status, 0, setup.stderr);
+  const payload = JSON.parse(setup.stdout);
+  assert.equal(payload.ready, true);
+  assert.equal(payload.auth.loggedIn, true);
+  assert.match(payload.auth.detail, /ChatGPT login active/);
+  assert.equal(payload.auth.brokerRecovery.discarded, true);
+  assert.match(payload.auth.brokerRecovery.error, /ENOENT/);
+  assert.match(payload.actionsTaken.join("\n"), /stale shared Codex runtime/);
+  assert.equal(payload.sessionRuntime.mode, "direct");
+  assert.equal(loadBrokerSession(repo), null);
+});
+
+test("setup replaces a live broker whose app-server can no longer read the account", async () => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  const fakeStatePath = path.join(binDir, "fake-codex-state.json");
+
+  // Start the shared broker while account/read fails, like an app-server that
+  // was started before the last `codex login` or Codex upgrade.
+  installFakeCodex(binDir, "account-read-fails");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+  fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
+
+  const env = buildEnv(binDir);
+  const review = run("node", [SCRIPT, "review"], { cwd: repo, env });
+  assert.equal(review.status, 0, review.stderr);
+
+  const staleBroker = loadBrokerSession(repo);
+  if (!staleBroker) {
+    return;
+  }
+
+  // The login is fine again on disk; only the running broker is stale.
+  installFakeCodex(binDir);
+
+  const setup = run("node", [SCRIPT, "setup", "--json"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+  const payload = JSON.parse(setup.stdout);
+  assert.equal(payload.ready, true);
+  assert.equal(payload.auth.loggedIn, true);
+  assert.equal(payload.auth.brokerRecovery.discarded, true);
+  assert.match(payload.auth.brokerRecovery.error, /workspace routing discovery failed/);
+  assert.equal(payload.sessionRuntime.mode, "direct");
+  assert.equal(loadBrokerSession(repo), null);
+
+  await waitFor(() => {
+    try {
+      process.kill(staleBroker.pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+
+  // The next command starts a fresh broker instead of reusing the stale one.
+  const startsBefore = JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).appServerStarts;
+  const secondReview = run("node", [SCRIPT, "review"], { cwd: repo, env });
+  assert.equal(secondReview.status, 0, secondReview.stderr);
+  const freshBroker = loadBrokerSession(repo);
+  assert.ok(freshBroker);
+  assert.notEqual(freshBroker.endpoint, staleBroker.endpoint);
+  assert.ok(JSON.parse(fs.readFileSync(fakeStatePath, "utf8")).appServerStarts > startsBefore);
+
+  const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo })
+  });
+  assert.equal(cleanup.status, 0, cleanup.stderr);
 });

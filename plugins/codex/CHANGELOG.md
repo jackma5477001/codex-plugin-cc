@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.10
+
+- `/codex:setup` no longer reports "not authenticated" when the workspace's shared Codex runtime is broken. Previously any error from the recorded broker was shown as a failed login: a broker that had exited (`connect ENOENT`), one busy with a running task, or one started before the last `codex login` or Codex upgrade (`workspace routing discovery failed`). Setup now asks a freshly started `codex app-server` instead and reports its answer.
+- When a fresh app-server answers where the shared runtime failed, setup shuts that runtime down and forgets it, so the next review or task starts a new one. It is kept while a job is queued or running, and setup says so. A busy runtime is never discarded. The recorded broker pid is only killed when the broker still answered on its socket, so a pid the system has since reused is not touched.
+- Setup lists the recovery under "Actions taken" with the original error.
+
 ## 1.0.9
 
 - Tracked the Codex catalog bump to GPT-6.2: the `sol` alias now resolves to `gpt-6.2-sol` and `astra` to `gpt-6.2-astra`, matching the model Codex itself defaults to.
